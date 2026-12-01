@@ -135,8 +135,14 @@ class ClientifyUpdater
 
         $extractDir = $tmpDir . '/extracted';
         mkdir($extractDir, 0755, true);
-        $zip->extractTo($extractDir);
+        $extracted = $zip->extractTo($extractDir);
         $zip->close();
+
+        if (!$extracted) {
+            AdminClientifyController::addLog('error', 'Auto-update: no se pudo extraer el ZIP en ' . $extractDir);
+            self::cleanTmp($tmpDir);
+            return ['success' => false, 'message' => 'No se pudo extraer el archivo ZIP descargado.'];
+        }
 
         // El ZIP tiene carpeta clientify/ dentro — buscarla
         $moduleSource = $extractDir . '/clientify';
@@ -154,15 +160,38 @@ class ClientifyUpdater
             return ['success' => false, 'message' => 'Estructura del ZIP inválida: no se encontró la carpeta del módulo.'];
         }
 
-        // Copiar archivos al directorio del módulo
-        $moduleDir = _PS_MODULE_DIR_ . 'clientify/';
-        self::copyDirectory($moduleSource, $moduleDir);
+        $moduleDir = rtrim(_PS_MODULE_DIR_, '/') . '/clientify';
 
-        // Invalidar OPcache para que PHP lea los archivos nuevos
+        // Antes de tocar nada, comprobar que se puede escribir en todos los destinos:
+        // si no, se abortaria a medias y quedaria una mezcla de archivos de dos versiones
+        $notWritable = array();
+        self::findNotWritable($moduleSource, $moduleDir, '', $notWritable);
+        if (!empty($notWritable)) {
+            return self::failCopy($tmpDir, 'sin permisos de escritura', $notWritable);
+        }
+
+        // clientify.php y config.xml (que llevan la version) se copian al final: si algo
+        // falla antes, el modulo sigue en la version anterior y se puede reintentar
+        $versionFiles = array('clientify.php', 'config.xml');
+        $failed = array();
+        self::copyDirectory($moduleSource, $moduleDir, '', $failed, $versionFiles);
+        if (empty($failed)) {
+            foreach ($versionFiles as $file) {
+                if (is_file($moduleSource . '/' . $file) && !@copy($moduleSource . '/' . $file, $moduleDir . '/' . $file)) {
+                    $failed[] = $file;
+                }
+            }
+        }
+
+        // Invalidar OPcache para que PHP lea los archivos nuevos (tambien si la copia fallo a medias)
         if (function_exists('opcache_reset')) {
             opcache_reset();
         } elseif (function_exists('opcache_invalidate')) {
-            opcache_invalidate($moduleDir . 'clientify.php', true);
+            opcache_invalidate($moduleDir . '/clientify.php', true);
+        }
+
+        if (!empty($failed)) {
+            return self::failCopy($tmpDir, 'fallo al copiar', $failed);
         }
 
         // Actualizar versión en ps_module para que el gestor de módulos la refleje
@@ -185,25 +214,83 @@ class ClientifyUpdater
         return ['success' => true, 'message' => 'Módulo actualizado a la versión ' . $release['version'] . ' correctamente.'];
     }
 
-    private static function copyDirectory($src, $dst)
+    /**
+     * Copia $src en $dst y anota en $failed las rutas (relativas al modulo) que no se
+     * pudieron crear o copiar. $skip son archivos de la raiz que no se copian aqui.
+     */
+    private static function copyDirectory($src, $dst, $rel, array &$failed, array $skip = array())
     {
-        $dir = opendir($src);
-        if (!is_dir($dst)) {
-            mkdir($dst, 0755, true);
+        if (!is_dir($dst) && !@mkdir($dst, 0755, true)) {
+            $failed[] = ($rel === '' ? '.' : $rel) . '/';
+            return;
         }
+        $dir = opendir($src);
+        while (($file = readdir($dir)) !== false) {
+            if ($file === '.' || $file === '..' || ($rel === '' && in_array($file, $skip))) {
+                continue;
+            }
+            $srcPath = $src . '/' . $file;
+            $dstPath = $dst . '/' . $file;
+            $relPath = $rel === '' ? $file : $rel . '/' . $file;
+            if (is_dir($srcPath)) {
+                self::copyDirectory($srcPath, $dstPath, $relPath, $failed);
+            } elseif (!@copy($srcPath, $dstPath)) {
+                $failed[] = $relPath;
+            }
+        }
+        closedir($dir);
+    }
+
+    /**
+     * Recorre $src y anota en $notWritable los destinos de $dst donde no se podria escribir:
+     * archivos existentes sin permiso de escritura, o carpetas donde no se pueden crear los nuevos.
+     */
+    private static function findNotWritable($src, $dst, $rel, array &$notWritable)
+    {
+        if (!is_dir($dst)) {
+            // La carpeta se creara: basta con poder escribir en la carpeta padre existente
+            $parent = dirname($dst);
+            while (!is_dir($parent) && dirname($parent) !== $parent) {
+                $parent = dirname($parent);
+            }
+            if (!is_writable($parent)) {
+                $notWritable[] = $rel . '/';
+            }
+            return;
+        }
+        $dirWritable = is_writable($dst);
+        $dir = opendir($src);
         while (($file = readdir($dir)) !== false) {
             if ($file === '.' || $file === '..') {
                 continue;
             }
             $srcPath = $src . '/' . $file;
             $dstPath = $dst . '/' . $file;
+            $relPath = $rel === '' ? $file : $rel . '/' . $file;
             if (is_dir($srcPath)) {
-                self::copyDirectory($srcPath, $dstPath);
-            } else {
-                copy($srcPath, $dstPath);
+                self::findNotWritable($srcPath, $dstPath, $relPath, $notWritable);
+            } elseif (file_exists($dstPath) ? !is_writable($dstPath) : !$dirWritable) {
+                $notWritable[] = $relPath;
             }
         }
         closedir($dir);
+    }
+
+    private static function failCopy($tmpDir, $reason, array $paths)
+    {
+        $shown = array_slice($paths, 0, 20);
+        $more = count($paths) > 20 ? ' (y ' . (count($paths) - 20) . ' mas)' : '';
+        AdminClientifyController::addLog(
+            'error',
+            'Auto-update: ' . $reason . ' en modules/clientify/: ' . implode(', ', $shown) . $more
+        );
+        self::cleanTmp($tmpDir);
+        return [
+            'success' => false,
+            'message' => 'No se pudo actualizar el módulo: ' . $reason . ' en ' . count($paths)
+                . ' archivo(s) de modules/clientify/ (' . implode(', ', array_slice($paths, 0, 5)) . (count($paths) > 5 ? ', ...' : '')
+                . '). Revisa los permisos de la carpeta del módulo o sube el ZIP manualmente.',
+        ];
     }
 
     private static function clearPsCache()
